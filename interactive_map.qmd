@@ -1,0 +1,455 @@
+---
+title: "Aging Landscapes: an atlas of neighborhood resource classes, 1990–2022"
+format:
+  html:
+    toc: false
+    embed-resources: true
+execute:
+  message: false
+  warning: false
+---
+
+<details>
+<summary>View code</summary>
+
+```{r setup, message=FALSE, warning=FALSE, results="hide"}
+pkgs <- c("sf", "dplyr", "readr", "stringr", "leaflet", "htmlwidgets", "htmltools")
+for (p in pkgs) {
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+  library(p, character.only = TRUE)
+}
+
+project_dir <- "/Users/delmelle/research/mesa"
+atlas_dir <- dirname(normalizePath(knitr::current_input(dir = TRUE)))
+
+out_dir <- file.path(atlas_dir, "interactive_maps")
+dir.create(out_dir, showWarnings = FALSE)
+```
+
+```{r palette, results="hide"}
+palette_combined <- c(
+  "Urban 1" = "#6A2C91",
+  "Urban 2" = "#C4161C",
+  "Urban 3" = "#DEB8FA",
+  "Urban 4" = "#EE7B18",
+  "Urban 5" = "#E5C21F",
+  "Rural 1" = "#1F6F45",
+  "Rural 2" = "#6FB08A"
+)
+
+gloss <- c(
+  "Urban 1" = "resource-dense cores",
+  "Urban 2" = "high-provision",
+  "Urban 3" = "mid-provision",
+  "Urban 4" = "park-rich, moderate services",
+  "Urban 5" = "resource-sparse",
+  "Rural 1" = "park rich",
+  "Rural 2" = "vegetated"
+)
+
+cluster_levels <- names(palette_combined)
+cluster_code   <- setNames(seq_along(cluster_levels), cluster_levels)
+```
+
+```{r read-clusters, results="hide"}
+clusters <- read_csv(file.path(project_dir, "tract_clusters_long.csv"), show_col_types = FALSE) %>%
+  mutate(GEOID = str_pad(as.character(GEOID), 11, "left", "0"),
+         YEAR  = as.integer(YEAR)) %>%
+  filter(Cluster %in% cluster_levels)
+
+map_years <- sort(unique(clusters$YEAR))
+
+cat(nrow(clusters), "tract-years |", n_distinct(clusters$GEOID), "tracts |",
+    "years", min(map_years), "-", max(map_years), "\n")
+```
+
+```{r trajectories, results="hide"}
+traj <- clusters %>%
+  transmute(GEOID, YEAR, code = unname(cluster_code[Cluster])) %>%
+  tidyr::complete(GEOID, YEAR = map_years, fill = list(code = 0L)) %>%
+  arrange(GEOID, YEAR) %>%
+  group_by(GEOID) %>%
+  summarise(t = paste0(code, collapse = ""), .groups = "drop")
+
+stopifnot(all(nchar(traj$t) == length(map_years)))
+cat("trajectories:", nrow(traj), "of length", length(map_years), "\n")
+```
+
+```{r read-geometry, results="hide"}
+tracts <- st_read(file.path(project_dir, "censusTracts_with_CBSA.shp"), quiet = TRUE)
+
+id_col <- grep("^geoid", names(tracts), value = TRUE, ignore.case = TRUE)
+id_col <- id_col[which.min(nchar(id_col))]
+
+tracts <- tracts %>%
+  rename(GEOID = all_of(id_col)) %>%
+  mutate(GEOID = str_pad(as.character(GEOID), 11, "left", "0")) %>%
+  select(GEOID) %>%
+  distinct(GEOID, .keep_all = TRUE) %>%
+  st_transform(5070) %>%
+  st_make_valid()
+
+cat("tracts with geometry:", nrow(tracts),
+    "| matched to a trajectory:", sum(tracts$GEOID %in% traj$GEOID), "\n")
+```
+
+```{r builder, results="hide"}
+# sf -> GeoJSON string, without adding a package dependency
+as_geojson <- function(x) {
+  f <- tempfile(fileext = ".geojson")
+  on.exit(unlink(f), add = TRUE)
+  suppressWarnings(
+    st_write(x, f, driver = "GeoJSON", quiet = TRUE,
+             layer_options = c("COORDINATE_PRECISION=5", "RFC7946=YES"))
+  )
+  paste(readLines(f, warn = FALSE), collapse = "")
+}
+
+build_map <- function(label, lon, lat, radius_km,
+                      simplify_m = 30, zoom = 11) {
+
+  centre <- st_sfc(st_point(c(lon, lat)), crs = 4326) %>% st_transform(5070)
+  circle <- st_buffer(centre, dist = radius_km * 1000)
+
+  area <- tracts %>%
+    st_filter(circle, .predicate = st_intersects) %>%
+    inner_join(traj, by = "GEOID")
+
+  if (nrow(area) == 0) stop("no tracts within ", radius_km, " km of ", label)
+
+  # light simplification: enough to cut the file size, not enough to be visible
+  area <- st_simplify(area, dTolerance = simplify_m, preserveTopology = TRUE) %>%
+    st_transform(4326)
+
+  cat(sprintf("%-22s %5d tracts\n", label, nrow(area)))
+
+  payload <- list(
+    geojson  = as_geojson(area),
+    years    = map_years,
+    label    = label,
+    clusters = unname(lapply(cluster_levels, function(nm) list(
+      code  = unname(cluster_code[nm]),
+      name  = nm,
+      color = unname(palette_combined[nm]),
+      gloss = unname(gloss[nm])
+    )))
+  )
+
+  leaflet(height = 500, options = leafletOptions(preferCanvas = TRUE, scrollWheelZoom = FALSE,
+                                   minZoom = 6, maxZoom = 16)) %>%
+    addTiles() %>%
+    setView(lng = lon, lat = lat, zoom = zoom) %>%
+    onRender(map_js, data = payload)
+}
+```
+
+```{r browser-code, results="hide"}
+map_js <- "
+function(el, x, data) {
+  var map = this;
+
+  var years    = data.years;
+  var clusters = data.clusters;
+  var colour   = {};
+  var meta     = {};
+  clusters.forEach(function(c){ colour[c.code] = c.color; meta[c.code] = c; });
+
+  var NODATA = '#e3e6ea';
+  var idx    = years.length - 1;
+  var transparency = 55;
+  var isolated = null;
+  var timer  = null;
+
+  function codeAt(f, i) { return parseInt(f.properties.t.charAt(i), 10); }
+
+  function styleOf(f) {
+    var c = codeAt(f, idx);
+    var hidden = c === 0 || (isolated !== null && c !== isolated);
+    return {
+      fillColor:   colour[c] || NODATA,
+      fillOpacity: hidden ? 0 : (100 - transparency) / 100,
+      color:       '#ffffff',
+      weight:      hidden ? 0 : 0.4,
+      opacity:     0.7
+    };
+  }
+
+  var layer = L.geoJSON(JSON.parse(data.geojson), {
+    style: styleOf,
+    onEachFeature: function(f, lyr) {
+      lyr.bindPopup(function(){ return popupHtml(f); }, {maxWidth: 320});
+      lyr.on('mouseover', function(){ this.setStyle({weight: 2, color: '#16181d'}); });
+      lyr.on('mouseout',  function(){ this.setStyle(styleOf(f)); });
+    }
+  }).addTo(map);
+
+  function redraw() { layer.setStyle(styleOf); }
+
+  // ---- popup: the full annual trajectory -----------------------------------
+  function popupHtml(f) {
+    var t = f.properties.t, out = [];
+    out.push('<div style=\"font:13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif\">');
+    out.push('<b>Tract ' + f.properties.GEOID + '</b>');
+
+    var bars = '';
+    for (var i = 0; i < years.length; i++) {
+      var c = parseInt(t.charAt(i), 10);
+      bars += '<i title=\"' + years[i] + '\" style=\"display:inline-block;width:' +
+              (240 / years.length) + 'px;height:20px;background:' +
+              (colour[c] || NODATA) + (i === idx ? ';outline:2px solid #16181d;outline-offset:-2px' : '') +
+              '\"></i>';
+    }
+    out.push('<div style=\"margin:6px 0 2px;font-size:0;line-height:0\">' + bars + '</div>');
+    out.push('<div style=\"display:flex;justify-content:space-between;font-size:10px;color:#6b7280\">' +
+             '<span>' + years[0] + '</span><span>' + years[years.length-1] + '</span></div>');
+
+    out.push('<div style=\"margin-top:8px\">');
+    for (var j = 0; j < years.length; j++) {
+      if (j > 0 && t.charAt(j) === t.charAt(j-1)) continue;   // only the changes
+      var m = meta[parseInt(t.charAt(j), 10)];
+      out.push('<div style=\"display:flex;align-items:center;gap:6px;padding:1px 0\">' +
+               '<span style=\"color:#6b7280;min-width:32px\">' + years[j] + '</span>' +
+               '<i style=\"width:12px;height:12px;border-radius:2px;background:' +
+               (m ? m.color : NODATA) + '\"></i>' +
+               '<b>' + (m ? m.name : 'not classified') + '</b>' +
+               '<span style=\"color:#6b7280\">' + (m ? m.gloss : '') + '</span></div>');
+    }
+    out.push('</div></div>');
+    return out.join('');
+  }
+
+  // ---- year slider ---------------------------------------------------------
+  var YearControl = L.Control.extend({
+    options: {position: 'topright'},
+    onAdd: function() {
+      var d = L.DomUtil.create('div', 'leaflet-bar');
+      d.style.cssText = 'background:rgba(255,255,255,.96);padding:10px 12px;' +
+        'width:260px;border-radius:6px;font:13px -apple-system,BlinkMacSystemFont,sans-serif';
+      d.innerHTML =
+        '<div style=\"font-weight:650;margin-bottom:2px\">' + data.label + '</div>' +
+        '<div style=\"display:flex;align-items:baseline;gap:8px;margin-bottom:4px\">' +
+          '<span class=\"yr\" style=\"font-size:22px;font-weight:650\">' + years[idx] + '</span>' +
+          '<button class=\"play\" style=\"margin-left:auto;font:inherit;font-size:12px;' +
+            'padding:2px 9px;border:1px solid #e3e6ea;background:#fff;border-radius:4px;' +
+            'cursor:pointer\">Play</button>' +
+        '</div>' +
+        '<input class=\"sl\" type=\"range\" min=\"0\" max=\"' + (years.length-1) +
+          '\" value=\"' + idx + '\" style=\"width:100%\">' +
+        '<div style=\"display:flex;justify-content:space-between;font-size:10px;' +
+          'color:#6b7280\"><span>' + years[0] + '</span><span>' +
+          years[years.length-1] + '</span></div>';
+
+      var label = L.DomUtil.create('label', '', d);
+      label.style.cssText = 'display:block;margin-top:10px';
+      var caption = L.DomUtil.create('span', '', label);
+      var slider = L.DomUtil.create('input', '', label);
+      slider.type = 'range';
+      slider.min = 0;
+      slider.max = 100;
+      slider.step = 5;
+      slider.value = transparency;
+      slider.style.cssText = 'display:block;width:100%;margin:4px 0 0';
+
+      function updateCaption() {
+        caption.textContent = 'Tract transparency: ' + transparency + '%';
+        slider.setAttribute('aria-valuetext', transparency + '%');
+      }
+      updateCaption();
+      slider.addEventListener('input', function() {
+        transparency = Number(slider.value);
+        updateCaption();
+        redraw();
+      });
+      L.DomEvent.on(slider, 'keydown', L.DomEvent.stopPropagation);
+      L.DomEvent.disableClickPropagation(d);
+      L.DomEvent.disableScrollPropagation(d);
+      return d;
+    }
+  });
+  map.addControl(new YearControl());
+
+  var sl   = el.querySelector('.sl');
+  var yr   = el.querySelector('.yr');
+  var play = el.querySelector('.play');
+
+  function setIdx(i) {
+    idx = i;
+    yr.textContent = years[idx];
+    sl.value = idx;
+    redraw();
+  }
+
+  sl.addEventListener('input', function(){ stop(); setIdx(Number(sl.value)); });
+
+  function stop() { clearInterval(timer); timer = null; play.textContent = 'Play'; }
+  play.addEventListener('click', function() {
+    if (timer) { stop(); return; }
+    if (idx === years.length - 1) setIdx(0);
+    play.textContent = 'Pause';
+    timer = setInterval(function() {
+      if (idx >= years.length - 1) { stop(); return; }
+      setIdx(idx + 1);
+    }, 500);
+  });
+
+  el.addEventListener('keydown', function(e) {
+    if (e.target.tagName === 'INPUT') return;
+    if (e.key === 'ArrowRight') { stop(); setIdx(Math.min(idx + 1, years.length - 1)); }
+    if (e.key === 'ArrowLeft')  { stop(); setIdx(Math.max(idx - 1, 0)); }
+  });
+
+  // ---- legend, click a class to isolate it ---------------------------------
+  var LegendControl = L.Control.extend({
+    options: {position: 'bottomright'},
+    onAdd: function() {
+      var d = L.DomUtil.create('div', 'leaflet-bar');
+      d.style.cssText = 'background:rgba(255,255,255,.96);padding:10px 12px;' +
+        'border-radius:6px;font:13px -apple-system,BlinkMacSystemFont,sans-serif';
+      var h = '<div style=\"font-size:10px;letter-spacing:.07em;color:#6b7280;' +
+              'text-transform:uppercase;font-weight:600;margin-bottom:6px\">Cluster</div>';
+      clusters.forEach(function(c, i) {
+        if (i > 0 && c.name.split(' ')[0] !== clusters[i-1].name.split(' ')[0]) {
+          h += '<div style=\"height:1px;background:#e3e6ea;margin:5px 0\"></div>';
+        }
+        h += '<div class=\"kk\" data-code=\"' + c.code + '\" style=\"display:flex;' +
+             'align-items:center;gap:7px;padding:2px 3px;cursor:pointer;border-radius:3px\">' +
+             '<i style=\"width:13px;height:13px;border-radius:2px;background:' + c.color +
+             ';border:1px solid rgba(0,0,0,.18)\"></i><b>' + c.name + '</b>' +
+             '<span style=\"color:#6b7280;font-size:12px\">' + c.gloss + '</span></div>';
+      });
+      d.innerHTML = h;
+      L.DomEvent.disableClickPropagation(d);
+
+      d.querySelectorAll('.kk').forEach(function(row) {
+        row.addEventListener('click', function() {
+          var code = Number(row.dataset.code);
+          isolated = (isolated === code) ? null : code;
+          d.querySelectorAll('.kk').forEach(function(r) {
+            var on = isolated !== null && Number(r.dataset.code) === isolated;
+            r.style.background = on ? '#eef1f4' : 'transparent';
+            r.style.opacity    = (isolated !== null && !on) ? 0.35 : 1;
+          });
+          redraw();
+        });
+      });
+      return d;
+    }
+  });
+  map.addControl(new LegendControl());
+}
+"
+```
+
+```{r case-studies, results="hide"}
+places <- tibble::tribble(
+  ~region, ~label, ~code, ~lon, ~lat, ~radius_km, ~zoom,
+  "Northeast and Mid-Atlantic", "New York, NY", "NYC", -73.9731, 40.7907, 18, 11,
+  "Midwest", "Chicago, IL", "CHI", -87.6298, 41.8781, 15, 11,
+  "Southeast", "Charlotte, NC", "CLT", -80.8431, 35.2271, 40, 10,
+  "Northeast and Mid-Atlantic", "Philadelphia, PA", "PHL", -75.1652, 39.9526, 20, 11,
+  "Northeast and Mid-Atlantic", "Buffalo, NY", "BUF", -78.8784, 42.8864, 30, 10,
+  "Mountain West", "Phoenix, AZ", "PHX", -112.0740, 33.4484, 45, 10,
+  "Southeast", "Asheville, NC", "AVL", -82.5515, 35.5951, 35, 10,
+  "Midwest", "Minneapolis–Saint Paul, MN", "MSP", -93.1800, 44.9600, 35, 10,
+  "Midwest", "Iowa City–Cedar Rapids, IA", "ICCR", -91.6000, 41.8200, 40, 10,
+  "Northeast and Mid-Atlantic", "Baltimore, MD", "BAL", -76.6122, 39.2904, 25, 10,
+  "Southeast", "Winston-Salem, NC", "WS", -80.2442, 36.0999, 30, 10,
+  "California", "Los Angeles, CA", "LA", -118.2437, 34.0522, 25, 10,
+  "Midwest", "Detroit, MI", "DET", -83.0458, 42.3314, 30, 10,
+  "Southeast", "Atlanta, GA", "ATL", -84.3880, 33.7490, 35, 10,
+  "Mountain West", "Denver, CO", "DEN", -104.9903, 39.7392, 30, 10,
+  "Pacific Northwest", "Seattle, WA", "SEA", -122.3321, 47.6062, 30, 10,
+  "Northeast and Mid-Atlantic", "Allentown–Bethlehem, PA", "LV", -75.4250, 40.6100, 30, 10,
+  "Northeast and Mid-Atlantic", "Boston, MA", "BOS", -71.0589, 42.3601, 30, 10,
+  "Northeast and Mid-Atlantic", "Washington, DC", "DC", -77.0369, 38.9072, 35, 10,
+  "Northeast and Mid-Atlantic", "Pittsburgh, PA", "PIT", -79.9959, 40.4406, 30, 10,
+  "Northeast and Mid-Atlantic", "Providence, RI", "PVD", -71.4128, 41.8240, 25, 10,
+  "Northeast and Mid-Atlantic", "Portland, ME", "PWM", -70.2568, 43.6591, 25, 10,
+  "Southeast", "Raleigh, NC", "RAL", -78.6382, 35.7796, 35, 10,
+  "Southeast", "Durham–Chapel Hill, NC", "DCH", -78.986, 35.953, 25, 10,
+  "Southeast", "Savannah, GA", "SAV", -81.0998, 32.0809, 30, 10,
+  "Southeast", "Charleston, SC", "CHS", -79.9311, 32.7765, 30, 10,
+  "Southeast", "Myrtle Beach, SC", "MYR", -78.8867, 33.6891, 30, 10,
+  "Southeast", "Greenville, SC", "GSP", -82.3940, 34.8526, 25, 10,
+  "Southeast", "Nashville, TN", "BNA", -86.7816, 36.1627, 35, 10,
+  "Florida", "The Villages, FL", "TVL", -81.9748, 28.9270, 20, 11,
+  "Florida", "Ocala, FL", "OCA", -82.1401, 29.1872, 25, 10,
+  "Florida", "Sarasota, FL", "SRQ", -82.5307, 27.3364, 25, 10,
+  "Florida", "Venice, FL", "VNC", -82.4543, 27.0998, 15, 11,
+  "Florida", "Punta Gorda, FL", "PGD", -82.0454, 26.9298, 18, 11,
+  "Florida", "Cape Coral–Fort Myers, FL", "CFM", -81.890, 26.600, 30, 10,
+  "Florida", "Naples, FL", "NAP", -81.7948, 26.1420, 25, 10,
+  "Florida", "Port St. Lucie, FL", "PSL", -80.3582, 27.2730, 25, 10,
+  "Florida", "Orlando, FL", "ORL", -81.3792, 28.5383, 35, 10,
+  "Florida", "St. Petersburg, FL", "STP", -82.6403, 27.7676, 25, 10,
+  "Florida", "Sun City Center, FL", "SCC", -82.3518, 27.7181, 15, 11,
+  "California", "Sacramento, CA", "SAC", -121.4944, 38.5816, 35, 10,
+  "California", "San Diego, CA", "SAN", -117.1611, 32.7157, 30, 10,
+  "California", "San Jose, CA", "SJC", -121.8863, 37.3382, 30, 10,
+  "California", "Oakland, CA", "OAK", -122.2711, 37.8044, 20, 11,
+  "California", "Fresno, CA", "FAT", -119.7871, 36.7378, 30, 10,
+  "California", "Riverside, CA", "RIV", -117.3962, 33.9533, 30, 10,
+  "California", "Palm Springs–Palm Desert, CA", "PSP", -116.455, 33.773, 25, 10,
+  "California", "Santa Rosa, CA", "STS", -122.7141, 38.4404, 25, 10,
+  "Mountain West", "Tucson, AZ", "TUS", -110.9747, 32.2226, 35, 10,
+  "Mountain West", "Sun City–Sun City West, AZ", "SCW", -112.315, 33.624, 15, 11,
+  "Mountain West", "Prescott, AZ", "PRC", -112.4685, 34.5400, 25, 10,
+  "Mountain West", "Green Valley, AZ", "GV", -111.009, 31.854, 16, 11,
+  "Mountain West", "Albuquerque–Rio Rancho, NM", "ABQ", -106.635, 35.174, 35, 10,
+  "Mountain West", "Santa Fe, NM", "SAF", -105.9378, 35.6870, 25, 10,
+  "Mountain West", "Las Cruces, NM", "LC", -106.7637, 32.3199, 25, 10,
+  "Mountain West", "St. George, UT", "SGU", -113.5841, 37.0965, 25, 10,
+  "Mountain West", "Las Vegas–Henderson, NV", "LAS", -115.100, 36.100, 35, 10,
+  "Mountain West", "Boise, ID", "BOI", -116.2023, 43.6150, 30, 10,
+  "Pacific Northwest", "Bend, OR", "BND", -121.3153, 44.0582, 25, 10,
+  "Texas", "Austin–Round Rock, TX", "AUS", -97.710, 30.390, 35, 10,
+  "Texas", "San Antonio, TX", "SAT", -98.4936, 29.4241, 35, 10,
+  "Midwest", "Madison, WI", "MSN", -89.4012, 43.0731, 25, 10,
+  "Midwest", "Ann Arbor, MI", "ARB", -83.7430, 42.2808, 25, 10
+)
+
+stopifnot(!anyDuplicated(places$code))
+purrr::pwalk(dplyr::select(places, -region), function(label, code, lon, lat, radius_km, zoom) {
+  m <- build_map(label, lon, lat, radius_km, zoom = zoom)
+  saveWidget(m, file.path(out_dir, paste0("map_", code, ".html")),
+             selfcontained = TRUE, title = paste("Aging Landscapes —", label))
+})
+```
+
+</details>
+
+```{r atlas, echo=FALSE}
+places <- dplyr::arrange(places, region, label)
+regions <- unique(places$region)
+region_id <- function(x) paste0("region-", gsub("[^a-z0-9]+", "-", tolower(x)))
+
+region_links <- lapply(regions, function(region) {
+  tags$a(href = paste0("#", region_id(region)), region)
+})
+
+sections <- lapply(regions, function(region) {
+  cities <- places[places$region == region, ]
+  city_maps <- lapply(seq_len(nrow(cities)), function(i) {
+    tags$section(
+      tags$h3(id = paste0("city-", cities$code[i]), cities$label[i]),
+      tags$iframe(
+        src = paste0("interactive_maps/map_", cities$code[i], ".html"),
+        `data-external` = "1", loading = "lazy", title = cities$label[i],
+        style = "display:block;width:100%;height:510px;border:0"
+      )
+    )
+  })
+  tags$section(
+    tags$h2(id = region_id(region), region),
+    city_maps,
+    tags$a(href = "#atlas-regions", "Back to regions")
+  )
+})
+
+tagList(
+  tags$nav(id = "atlas-regions", `aria-label` = "Atlas regions",
+           style = "display:flex;flex-wrap:wrap;gap:.4rem 1rem;margin:1rem 0",
+           region_links),
+  sections
+)
+```
