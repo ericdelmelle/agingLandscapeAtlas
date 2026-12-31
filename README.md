@@ -1,2 +1,2 @@
 # agingLandscapeAtlas
-atlas of Ageing Landscaper project
+atlas of Aging Landscaper project
